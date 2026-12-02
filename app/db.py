@@ -1,9 +1,19 @@
-"""SQLite 持久层：薄片、图组（staging/active/retired）、图片、圈注。"""
+"""SQLite 持久层：薄片、图组（staging/active/retired）、图片、圈注。
+
+并发模型（修复同薄片「登记圈注」与「启用新组」竞争）：
+- 每张薄片一把进程内锁，串行化该薄片上的「登记圈注 / 启用图组」；
+  先提交的一方成为后到一方必须核对的状态，锁按薄片隔离，不跨薄片互斥。
+- 覆盖核对走只读事务、不持 SQLite 写锁；仅最后一小段状态翻转 / 插入用
+  BEGIN IMMEDIATE 写事务，杜绝两连接读锁升级写锁时相互死锁。
+- 配合 WAL：读路径（取图、列表）从不加薄片锁、不阻塞写，核对覆盖期间
+  学生照常取图，其他薄片的登记也无需等待。
+"""
 from __future__ import annotations
 
-import os
 import sqlite3
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,6 +67,10 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
 
+# 测试钩子：覆盖核对开始前的阻塞回调（生产环境恒为 None，零开销）
+_coverage_gate = None
+
+
 class CoverageError(Exception):
     """启用新图组时存在无法由单张新图裁全的圈注。"""
 
@@ -71,16 +85,39 @@ class Database:
         self.data_dir = Path(data_dir)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        # 每张薄片一把串行锁：只串行化同薄片的登记/启用，不跨薄片互斥
+        self._section_locks: dict[str, threading.RLock] = {}
+        self._locks_guard = threading.Lock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self, *, immediate: bool = False):
         conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            if immediate:
+                # 立即取得写锁，避免 deferred 事务读锁升级写锁时的相互死锁
+                conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _section_lock(self, section_id: str) -> threading.RLock:
+        with self._locks_guard:
+            lock = self._section_locks.get(section_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._section_locks[section_id] = lock
+            return lock
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            # WAL：读写不互相阻塞，覆盖核对期间取图/列表照常服务
+            # （journal_mode 是数据库级持久设置，初始化一次即可）
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(SCHEMA)
 
     # ---------- 薄片 ----------
@@ -226,47 +263,73 @@ class Database:
         return row["group_id"] if row else None
 
     def activate_group(self, group_id: str) -> dict:
-        """整组换图：核对全部圈注可由单张新图裁全后才切换，否则原样保留。"""
+        """整组换图：核对全部圈注可由单张新图裁全后才切换，否则原样保留。
+
+        与同薄片的圈注登记共用一把薄片锁串行，保证「先入库的圈注必被本次
+        启用核对；先完成的换组决定登记的核对组」。覆盖核对走只读事务，
+        不持有 SQLite 写锁，其他薄片的登记无需等待；仅最后的状态翻转在
+        短暂的 IMMEDIATE 写事务内完成。
+        """
+        # 先查出所属薄片（读路径，不持锁）
         with self._connect() as conn:
             group = conn.execute(
                 "SELECT * FROM groups WHERE group_id = ?", (group_id,)
             ).fetchone()
-            if group is None:
-                raise KeyError(f"图组 {group_id} 不存在")
-            section_id = group["section_id"]
-            if group["status"] == "active":
-                return {"group_id": group_id, "status": "active", "switched": False}
-            if group["status"] == "retired":
-                raise ValueError("已退役图组不能重新启用")
+        if group is None:
+            raise KeyError(f"图组 {group_id} 不存在")
 
-            footprints = self._footprints(conn, group_id)
-            if not footprints:
-                raise ValueError("空图组不能启用")
+        with self._section_lock(group["section_id"]):
+            # ---- 只读阶段：状态判定 + 覆盖核对（不持写锁）----
+            with self._connect() as conn:
+                group = conn.execute(
+                    "SELECT * FROM groups WHERE group_id = ?", (group_id,)
+                ).fetchone()
+                section_id = group["section_id"]
+                if group["status"] == "active":
+                    # 仍在用：再启用不算一次切换
+                    return {"group_id": group_id, "status": "active", "switched": False}
+                if group["status"] == "retired":
+                    raise ValueError("已退役图组不能重新启用")
 
-            anno_rows = conn.execute(
-                "SELECT annotation_no, x_min, y_min, x_max, y_max "
-                "FROM annotations WHERE section_id = ?",
-                (section_id,),
-            ).fetchall()
-            rects = [
-                (r["annotation_no"], Rect(r["x_min"], r["y_min"], r["x_max"], r["y_max"]))
-                for r in anno_rows
-            ]
-            from .geometry import uncovered_annotations
+                footprints = self._footprints(conn, group_id)
+                if not footprints:
+                    raise ValueError("空图组不能启用")
 
-            bad = uncovered_annotations(footprints, rects)
-            if bad:
-                # 不做任何写入，原 active 组保持不变
-                raise CoverageError(bad)
+                anno_rows = conn.execute(
+                    "SELECT annotation_no, x_min, y_min, x_max, y_max "
+                    "FROM annotations WHERE section_id = ?",
+                    (section_id,),
+                ).fetchall()
+                rects = [
+                    (r["annotation_no"], Rect(r["x_min"], r["y_min"], r["x_max"], r["y_max"]))
+                    for r in anno_rows
+                ]
+                from .geometry import uncovered_annotations
 
-            previous_active = self.active_group_id(conn, section_id)
-            conn.execute(
-                "UPDATE groups SET status = 'retired' WHERE section_id = ? AND status = 'active'",
-                (section_id,),
-            )
-            conn.execute(
-                "UPDATE groups SET status = 'active' WHERE group_id = ?", (group_id,)
-            )
+                if _coverage_gate is not None:  # 测试钩子：模拟覆盖核对耗时
+                    _coverage_gate()
+                bad = uncovered_annotations(footprints, rects)
+                if bad:
+                    # 只读阶段，无任何写入，原 active 组保持不变
+                    raise CoverageError(bad)
+
+            # ---- 写入阶段：仅此处短暂持有写锁 ----
+            # 薄片锁内无人能改本薄片状态，翻转前再确认一次组状态即可。
+            with self._connect(immediate=True) as conn:
+                fresh = conn.execute(
+                    "SELECT status FROM groups WHERE group_id = ?", (group_id,)
+                ).fetchone()
+                if fresh is None or fresh["status"] != "staging":  # 理论不可达
+                    raise RuntimeError(f"图组 {group_id} 状态在核对期间发生变化")
+                previous_active = self.active_group_id(conn, section_id)
+                conn.execute(
+                    "UPDATE groups SET status = 'retired' "
+                    "WHERE section_id = ? AND status = 'active'",
+                    (section_id,),
+                )
+                conn.execute(
+                    "UPDATE groups SET status = 'active' WHERE group_id = ?", (group_id,)
+                )
         return {
             "group_id": group_id,
             "status": "active",
@@ -280,46 +343,57 @@ class Database:
     def add_annotation(
         self, section_id: str, annotation_no: str, rect: Rect,
     ) -> dict:
-        with self._connect() as conn:
-            sec = conn.execute(
-                "SELECT 1 FROM sections WHERE section_id = ?", (section_id,)
-            ).fetchone()
-            if sec is None:
-                raise KeyError(f"薄片 {section_id} 不存在")
-            active_id = self.active_group_id(conn, section_id)
-            if active_id is None:
-                raise RuntimeError("该薄片还没有现用（active）图组，无法登记圈注")
-            footprints = self._footprints(conn, active_id)
-            from .geometry import choose_best_image
+        # 与同薄片的启用新组串行：拿到锁时看到的 active 组就是要核对的现用组，
+        # 若换组先完成则按新组核对，盖不全直接拒绝、圈注不入库。
+        with self._section_lock(section_id):
+            # ---- 只读阶段：找现用组、核对覆盖（不持写锁）----
+            with self._connect() as conn:
+                sec = conn.execute(
+                    "SELECT 1 FROM sections WHERE section_id = ?", (section_id,)
+                ).fetchone()
+                if sec is None:
+                    raise KeyError(f"薄片 {section_id} 不存在")
+                active_id = self.active_group_id(conn, section_id)
+                if active_id is None:
+                    raise RuntimeError("该薄片还没有现用（active）图组，无法登记圈注")
+                footprints = self._footprints(conn, active_id)
+                from .geometry import choose_best_image
 
-            best = choose_best_image(footprints, rect)
-            if best is None:
-                raise CoverageError([annotation_no])
-            dup = conn.execute(
-                "SELECT 1 FROM annotations WHERE section_id = ? AND annotation_no = ?",
-                (section_id, annotation_no),
-            ).fetchone()
-            if dup is not None:
-                raise ValueError(f"圈注号 {annotation_no} 在该薄片下已存在")
-            # 取命中图片的 image_id（按元数据顺序对应）
-            img_rows = conn.execute(
-                "SELECT image_id, x0, y0, scale, rotation, width_px, height_px "
-                "FROM images WHERE group_id = ? ORDER BY seq",
-                (active_id,),
-            ).fetchall()
-            image_id = None
-            for r, fp in zip(img_rows, footprints):
-                if fp is best:
-                    image_id = r["image_id"]
-                    break
-            conn.execute(
-                "INSERT INTO annotations(section_id, annotation_no, x_min, y_min, x_max, y_max, "
-                "group_id, image_id, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (
-                    section_id, annotation_no, rect.x_min, rect.y_min,
-                    rect.x_max, rect.y_max, active_id, image_id, _now(),
-                ),
-            )
+                best = choose_best_image(footprints, rect)
+                if best is None:
+                    raise CoverageError([annotation_no])
+                dup = conn.execute(
+                    "SELECT 1 FROM annotations WHERE section_id = ? AND annotation_no = ?",
+                    (section_id, annotation_no),
+                ).fetchone()
+                if dup is not None:
+                    raise ValueError(f"圈注号 {annotation_no} 在该薄片下已存在")
+                # 取命中图片的 image_id（按元数据顺序对应）
+                img_rows = conn.execute(
+                    "SELECT image_id, x0, y0, scale, rotation, width_px, height_px "
+                    "FROM images WHERE group_id = ? ORDER BY seq",
+                    (active_id,),
+                ).fetchall()
+                image_id = None
+                for r, fp in zip(img_rows, footprints):
+                    if fp is best:
+                        image_id = r["image_id"]
+                        break
+
+            # ---- 写入阶段：薄片锁内状态不会变，短暂持写锁插入 ----
+            try:
+                with self._connect(immediate=True) as conn:
+                    conn.execute(
+                        "INSERT INTO annotations(section_id, annotation_no, x_min, y_min, x_max, y_max, "
+                        "group_id, image_id, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            section_id, annotation_no, rect.x_min, rect.y_min,
+                            rect.x_max, rect.y_max, active_id, image_id, _now(),
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                # 兜底：同圈注号并发登记（同薄片锁已串行，正常不可达）
+                raise ValueError(f"圈注号 {annotation_no} 在该薄片下已存在") from exc
         return {
             "section_id": section_id,
             "annotation_no": annotation_no,
